@@ -1,4 +1,4 @@
-# DocuTrace — Evidence-First Document Intelligence
+# DocuTrace:  Evidence-First Document Intelligence
 
 DocuTrace is an AI-powered document intelligence system that enables users to upload PDF documents and ask questions about their content. It uses Retrieval-Augmented Generation (RAG), semantic search, and Large Language Models (LLMs) to generate context-grounded answers from retrieved document evidence.
 
