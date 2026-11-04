@@ -1,3 +1,5 @@
+import os
+os.environ.setdefault("ENVIRONMENT", "development")
 from search_engine import index_chunks, search_chunks
 
 sample_chunks = [

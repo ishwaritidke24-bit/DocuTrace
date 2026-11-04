@@ -1,4 +1,3 @@
-
 # Python virtual environment
 .venv/
 venv/
@@ -17,6 +16,12 @@ models/
 
 # Environment secrets
 .env
+*.env.local
+
+# Logs and temporary test PDFs
+*.log
+*.pdf
+test_*.pdf
 
 # Jupyter
 .ipynb_checkpoints/

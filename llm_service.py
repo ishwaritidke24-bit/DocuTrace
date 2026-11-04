@@ -1,18 +1,30 @@
 import os
+import threading
 
 from dotenv import load_dotenv
 from google import genai
 
 load_dotenv()
 
-def _get_client():
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError(
-            "GEMINI_API_KEY is missing. Add it to your environment variables."
-        )
-    return genai.Client(api_key=api_key)
+_client = None
+_client_lock = threading.Lock()
 
+
+def _get_client():
+    global _client
+    if _client is None:
+        with _client_lock:
+            if _client is None:
+                api_key = os.getenv("GEMINI_API_KEY")
+                if not api_key:
+                    raise RuntimeError(
+                        "GEMINI_API_KEY is missing. Add it to your environment variables."
+                    )
+                _client = genai.Client(
+                    api_key=api_key,
+                    http_options={"timeout": 30000},
+                )
+    return _client
 
 
 def generate_answer(question: str, sources: list[dict]) -> str:
