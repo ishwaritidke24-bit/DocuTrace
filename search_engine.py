@@ -1,4 +1,5 @@
 import gc
+import logging
 import math
 import os
 import threading
@@ -10,6 +11,7 @@ from google.genai import types
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
 
+logger = logging.getLogger(__name__)
 load_dotenv()
 
 # Versioned Qdrant collection for 768-dimensional Gemini embeddings
