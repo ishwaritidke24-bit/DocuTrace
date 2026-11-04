@@ -23,10 +23,14 @@ if sys.stderr and hasattr(sys.stderr, "reconfigure"):
     except Exception:
         pass
 
+import logging
 import pymupdf
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from qdrant_client.http.exceptions import UnexpectedResponse
+
+logger = logging.getLogger("docutrace")
 
 from llm_service import generate_answer
 from search_engine import (
@@ -40,6 +44,9 @@ from search_engine import (
     mark_document_completed,
     is_document_ready,
     log_stage,
+    COLLECTION_NAME,
+    VECTOR_SIZE,
+    embed_query,
 )
 from fastapi.responses import JSONResponse
 
@@ -1298,12 +1305,36 @@ def query_document(request: QueryRequest):
                 document_id=request.document_id.strip(),
                 limit=RETRIEVAL_LIMIT,
             )
-
-        except Exception as exc:
-            print("[DocuTrace] Document search failed:", repr(exc))
+        except UnexpectedResponse as exc:
+            status_code = getattr(exc, "status_code", None)
+            reason_phrase = getattr(exc, "reason_phrase", "")
+            raw_content = getattr(exc, "content", b"")
+            content_str = (
+                raw_content.decode("utf-8", errors="replace")
+                if isinstance(raw_content, bytes)
+                else str(raw_content)
+            )
+            logger.exception(
+                f"[DocuTrace Qdrant Error] Class: {exc.__class__.__name__} | Status: {status_code} ({reason_phrase})\n"
+                f"  Response Body: {content_str}\n"
+                f"  Context: document_id={request.document_id}, collection={COLLECTION_NAME}"
+            )
+            print(
+                f"[DocuTrace Qdrant Error] Class: {exc.__class__.__name__} | Status: {status_code} ({reason_phrase})\n"
+                f"  Response Body: {content_str}\n"
+                f"  Context: document_id={request.document_id}",
+                flush=True,
+            )
             raise HTTPException(
                 status_code=500,
-                detail="Document search failed.",
+                detail=f"Document search failed: Qdrant [{status_code}] {reason_phrase} - {content_str}",
+            ) from exc
+        except Exception as exc:
+            logger.exception(f"[DocuTrace Document search failed]: {exc}")
+            print(f"[DocuTrace] Document search failed: {type(exc).__name__}: {exc}", flush=True)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Document search failed: {type(exc).__name__}: {exc}",
             ) from exc
 
         clean_q = question.encode("ascii", errors="replace").decode("ascii")
@@ -1405,3 +1436,154 @@ def query_document(request: QueryRequest):
         }
     finally:
         _query_semaphore.release()
+
+
+@app.get("/debug/inspect-production-qdrant/{document_id}")
+def inspect_production_qdrant(document_id: str):
+    """
+    Diagnostic endpoint fulfilling Phase 2 & Phase 4:
+    Inspects collection schema, documents, chunks, manifests, and executes test query formulations.
+    """
+    cli = get_qdrant_client()
+    report = {
+        "document_id": document_id,
+        "collection_name": COLLECTION_NAME,
+        "collection_info": None,
+        "document_points_found": 0,
+        "manifest_found": False,
+        "chunks_found": 0,
+        "points_summary": [],
+        "test_queries": {},
+    }
+
+    # 1. Collection metadata
+    try:
+        col_info = cli.get_collection(COLLECTION_NAME)
+        params = col_info.config.params
+        vectors_config = params.vectors
+        report["collection_info"] = {
+            "status": str(col_info.status),
+            "points_count": col_info.points_count,
+            "indexed_vectors_count": getattr(col_info, "indexed_vectors_count", None),
+            "vectors_config": str(vectors_config),
+        }
+    except Exception as e:
+        report["collection_info_error"] = f"{type(e).__name__}: {e}"
+
+    # 2. Inspect points belonging to document_id
+    try:
+        points, _ = cli.scroll(
+            collection_name=COLLECTION_NAME,
+            scroll_filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="document_id",
+                        match=models.MatchValue(value=document_id),
+                    )
+                ]
+            ),
+            limit=20,
+            with_payload=True,
+            with_vectors=False,
+        )
+        report["document_points_found"] = len(points)
+        for p in points:
+            payload = p.payload or {}
+            is_manifest = payload.get("is_manifest", False)
+            if is_manifest:
+                report["manifest_found"] = True
+            else:
+                report["chunks_found"] += 1
+            report["points_summary"].append({
+                "id": str(p.id),
+                "is_manifest": is_manifest,
+                "page": payload.get("page"),
+                "chunk": payload.get("chunk"),
+                "text_snippet": payload.get("text", "")[:80],
+                "status": payload.get("status"),
+                "total_chunks": payload.get("total_chunks"),
+            })
+    except Exception as e:
+        report["scroll_error"] = f"{type(e).__name__}: {e}"
+
+    # 3. Test Phase 4 retrieval variations
+    dummy_vec = [0.01] * VECTOR_SIZE
+    try:
+        res = cli.query_points(
+            collection_name=COLLECTION_NAME,
+            query=dummy_vec,
+            query_filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="document_id",
+                        match=models.MatchValue(value=document_id),
+                    )
+                ],
+                must_not=[
+                    models.FieldCondition(
+                        key="is_manifest",
+                        match=models.MatchValue(value=True),
+                    )
+                ],
+            ),
+            limit=3,
+            with_payload=True,
+        )
+        report["test_queries"]["query_points_dummy"] = {
+            "status": "success",
+            "hits": len(res.points),
+        }
+    except Exception as e:
+        err_info = {
+            "class": type(e).__name__,
+            "message": str(e),
+        }
+        if hasattr(e, "status_code"):
+            err_info["status_code"] = getattr(e, "status_code")
+            err_info["reason_phrase"] = getattr(e, "reason_phrase")
+            raw = getattr(e, "content", b"")
+            err_info["content"] = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+        report["test_queries"]["query_points_dummy"] = err_info
+
+    # Test B: Real query vector
+    try:
+        real_vec = embed_query("What is the contract value?")
+        res = cli.query_points(
+            collection_name=COLLECTION_NAME,
+            query=real_vec,
+            query_filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="document_id",
+                        match=models.MatchValue(value=document_id),
+                    )
+                ],
+                must_not=[
+                    models.FieldCondition(
+                        key="is_manifest",
+                        match=models.MatchValue(value=True),
+                    )
+                ],
+            ),
+            limit=3,
+            with_payload=True,
+        )
+        report["test_queries"]["query_points_real_gemini"] = {
+            "status": "success",
+            "hits": len(res.points),
+            "top_score": res.points[0].score if res.points else None,
+            "top_snippet": res.points[0].payload.get("text", "")[:100] if res.points else None,
+        }
+    except Exception as e:
+        err_info = {
+            "class": type(e).__name__,
+            "message": str(e),
+        }
+        if hasattr(e, "status_code"):
+            err_info["status_code"] = getattr(e, "status_code")
+            err_info["reason_phrase"] = getattr(e, "reason_phrase")
+            raw = getattr(e, "content", b"")
+            err_info["content"] = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+        report["test_queries"]["query_points_real_gemini"] = err_info
+
+    return report

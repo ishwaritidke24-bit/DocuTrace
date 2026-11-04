@@ -1,4 +1,5 @@
 import gc
+import math
 import os
 import threading
 import time
@@ -7,6 +8,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 load_dotenv()
 
@@ -158,11 +160,30 @@ def embed_texts(
 
 def embed_query(query: str, max_retries: int = 3) -> list[float]:
     """Generate a 768-dimensional query vector using RETRIEVAL_QUERY task type."""
+    clean_q = query.strip()
     model = get_embedding_model()
-    res = model.encode(query)
+    res = model.encode(clean_q)
     if isinstance(res, list) and res and isinstance(res[0], list):
-        return res[0]
-    return res
+        query_vector = res[0]
+    else:
+        query_vector = res
+
+    vec_len = len(query_vector) if isinstance(query_vector, list) else 0
+    all_finite = isinstance(query_vector, list) and all(
+        isinstance(x, (int, float)) and math.isfinite(x) for x in query_vector
+    )
+    norm = math.sqrt(sum(x * x for x in query_vector)) if all_finite else 0.0
+
+    print(
+        f"[DocuTrace Diagnostic Phase 3] embed_query: model={EMBEDDING_MODEL_NAME}, task_type=RETRIEVAL_QUERY, "
+        f"dimensions={vec_len}, all_finite={all_finite}, vector_norm={norm:.4f}",
+        flush=True,
+    )
+    if vec_len != VECTOR_SIZE:
+        raise ValueError(f"Query embedding dimension mismatch: expected {VECTOR_SIZE}, got {vec_len}")
+    if not all_finite:
+        raise ValueError("Query embedding contains non-finite values (NaN or Inf).")
+    return query_vector
 
 
 def get_qdrant_client() -> QdrantClient:
@@ -478,26 +499,44 @@ def search_chunks(
     with _inference_lock:
         query_vector = embed_query(question)
 
-    results = cli.query_points(
-        collection_name=collection_name,
-        query=query_vector,
-        query_filter=models.Filter(
-            must=[
-                models.FieldCondition(
-                    key="document_id",
-                    match=models.MatchValue(value=document_id),
-                )
-            ],
-            must_not=[
-                models.FieldCondition(
-                    key="is_manifest",
-                    match=models.MatchValue(value=True),
-                )
-            ],
-        ),
-        limit=limit,
-        with_payload=True,
-    ).points
+    try:
+        results = cli.query_points(
+            collection_name=collection_name,
+            query=query_vector,
+            query_filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="document_id",
+                        match=models.MatchValue(value=document_id),
+                    )
+                ],
+                must_not=[
+                    models.FieldCondition(
+                        key="is_manifest",
+                        match=models.MatchValue(value=True),
+                    )
+                ],
+            ),
+            limit=limit,
+            with_payload=True,
+        ).points
+    except UnexpectedResponse as exc:
+        status_code = getattr(exc, "status_code", None)
+        reason_phrase = getattr(exc, "reason_phrase", "")
+        raw_content = getattr(exc, "content", b"")
+        content_str = (
+            raw_content.decode("utf-8", errors="replace")
+            if isinstance(raw_content, bytes)
+            else str(raw_content)
+        )
+        print(
+            f"[DocuTrace search_chunks Error] Qdrant UnexpectedResponse: "
+            f"status={status_code} ({reason_phrase}) "
+            f"body={content_str} "
+            f"context: doc_id={document_id}, collection={collection_name}, vec_len={len(query_vector) if query_vector else 0}",
+            flush=True,
+        )
+        raise
 
     return [
         {
