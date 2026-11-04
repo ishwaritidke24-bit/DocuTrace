@@ -201,6 +201,18 @@ def get_qdrant_client() -> QdrantClient:
     return _qdrant_client
 
 
+def close_qdrant_client():
+    """Safely closes the active QdrantClient instance and clears the singleton reference."""
+    global _qdrant_client
+    with _client_lock:
+        if _qdrant_client is not None:
+            try:
+                _qdrant_client.close()
+            except Exception:
+                pass
+            _qdrant_client = None
+
+
 def verify_qdrant_connection(cli: QdrantClient | None = None) -> dict:
     """
     Actively verify that Qdrant connection and authentication work.

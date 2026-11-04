@@ -2,6 +2,7 @@ import os
 import unittest
 from search_engine import (
     get_qdrant_client,
+    close_qdrant_client,
     is_explicit_development_mode,
     verify_qdrant_connection,
 )
@@ -11,10 +12,10 @@ class TestQdrantCloudEnforcement(unittest.TestCase):
     def setUp(self):
         self._orig_env = dict(os.environ)
         # Reset cached client
-        search_engine._qdrant_client = None
+        close_qdrant_client()
 
     def tearDown(self):
-        search_engine._qdrant_client = None
+        close_qdrant_client()
         os.environ.clear()
         os.environ.update(self._orig_env)
 

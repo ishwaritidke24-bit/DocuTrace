@@ -3,10 +3,12 @@ os.environ.setdefault("ENVIRONMENT", "test")
 import unittest
 import uuid
 import main
+import search_engine
 from search_engine import (
     index_chunk_batch,
     delete_document_chunks,
     get_qdrant_client,
+    close_qdrant_client,
     COLLECTION_NAME,
 )
 from qdrant_client import models
@@ -16,6 +18,15 @@ import pymupdf
 import time
 
 class TestPartialUploadRollback(unittest.TestCase):
+    def setUp(self):
+        # Deterministic offline mock embedding for test suite
+        self._orig_encode = search_engine.get_embedding_model().encode
+        search_engine.get_embedding_model().encode = lambda texts, *args, **kwargs: [[0.01] * 768 for _ in texts]
+
+    def tearDown(self):
+        search_engine.get_embedding_model().encode = self._orig_encode
+        close_qdrant_client()
+
     def test_delete_document_chunks_cleans_up(self):
         doc_id = str(uuid.uuid4())
         chunks = [
@@ -72,12 +83,12 @@ class TestPartialUploadRollback(unittest.TestCase):
         call_count = [0]
         tracked_doc_id = [None]
 
-        def failing_index_batch(chunks, document_id):
+        def failing_index_batch(chunks, document_id, *args, **kwargs):
             tracked_doc_id[0] = document_id
             call_count[0] += 1
             if call_count[0] >= 2:
                 raise RuntimeError("Simulated Qdrant network failure on batch 2")
-            return original_index(chunks, document_id)
+            return original_index(chunks, document_id, *args, **kwargs)
 
         main.index_chunk_batch = failing_index_batch
 

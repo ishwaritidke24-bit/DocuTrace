@@ -2,9 +2,11 @@ import ctypes
 import io
 import os
 os.environ.setdefault("ENVIRONMENT", "development")
+os.environ["MIN_SIMILARITY_SCORE"] = "0.25"
 import unittest.mock
 import pymupdf
 from fastapi import HTTPException
+import search_engine
 import main
 from main import (
     process_pdf_upload,
@@ -72,6 +74,25 @@ def run_audit():
     mem_start = get_rss_mb()
     print(f"[Initial Base Working Set] {mem_start:.2f} MB", flush=True)
 
+    def smart_mock_encode(texts, *args, **kwargs):
+        if isinstance(texts, str):
+            texts = [texts]
+        vecs = []
+        keywords = ["payment", "invoice", "invoicing", "jurisdiction", "delaware", "deadline", "obligations", "agreement", "contract"]
+        for t in texts:
+            t_lower = t.lower()
+            vec = [0.0] * 768
+            for idx, kw in enumerate(keywords):
+                if kw in t_lower:
+                    vec[idx * 10] = 1.0
+            norm = sum(x * x for x in vec) ** 0.5
+            if norm == 0.0:
+                vec[100] = 1.0
+                norm = 1.0
+            vecs.append([x / norm for x in vec])
+        return vecs
+
+    search_engine.get_embedding_model().encode = smart_mock_encode
     with unittest.mock.patch("main.generate_answer", side_effect=mock_generate_answer):
         # 1. Small PDF Upload (test_sample.pdf)
         with open("test_sample.pdf", "rb") as f:

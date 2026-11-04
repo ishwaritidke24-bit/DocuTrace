@@ -46,6 +46,14 @@ class TestConcurrencyRollbackPersistence(unittest.TestCase):
             print(f"\n[DocuTrace Cleanup] Successfully deleted disposable collection: {cls.test_collection}")
         except Exception as exc:
             print(f"\n[DocuTrace Cleanup] Note: {exc}")
+        search_engine.close_qdrant_client()
+
+    def setUp(self):
+        self._orig_encode = search_engine.get_embedding_model().encode
+        search_engine.get_embedding_model().encode = lambda texts, *args, **kwargs: [[0.01] * 768 for _ in texts]
+
+    def tearDown(self):
+        search_engine.get_embedding_model().encode = self._orig_encode
 
     # -------------------------------------------------------------
     # ITEM 4: Concurrency and Memory
