@@ -4,6 +4,5 @@ pydantic
 PyMuPDF
 python-dotenv
 google-genai
-sentence-transformers
 qdrant-client
 python-multipart

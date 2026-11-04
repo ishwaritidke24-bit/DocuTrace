@@ -64,8 +64,8 @@ class TestConcurrencyRollbackPersistence(unittest.TestCase):
             time.sleep(0.05)  # Simulate forward pass duration
             active_inferences[0] -= 1
             if isinstance(texts, str):
-                return [0.1] * 384
-            return [[0.1] * 384 for _ in texts]
+                return [0.1] * 768
+            return [[0.1] * 768 for _ in texts]
 
         # Launch 5 concurrent threads calling search_chunks and index_chunk_batch
         original_encode = model.encode

@@ -4,26 +4,21 @@ import threading
 import time
 import uuid
 from dotenv import load_dotenv
-import torch
-from sentence_transformers import SentenceTransformer
+from google import genai
+from google.genai import types
 from qdrant_client import QdrantClient, models
-
-# Restrict PyTorch thread pools to prevent memory bloat and CPU thrashing
-torch.set_num_threads(1)
-try:
-    torch.set_num_interop_threads(1)
-except RuntimeError:
-    pass
 
 load_dotenv()
 
-COLLECTION_NAME = "doctrace_chunks"
-VECTOR_SIZE = 384
+# Versioned Qdrant collection for 768-dimensional Gemini embeddings
+COLLECTION_NAME = os.getenv("QDRANT_COLLECTION_NAME", "pdf_documents_v2")
+VECTOR_SIZE = 768
+EMBEDDING_MODEL_NAME = "gemini-embedding-001"
 
-_embedding_model: SentenceTransformer | None = None
-_model_lock = threading.Lock()
+_gemini_client: genai.Client | None = None
+_gemini_lock = threading.Lock()
 
-# Inference concurrency lock to serialize PyTorch forward passes and cap tensor memory
+# Inference / API concurrency lock to throttle simultaneous external embedding requests
 _inference_lock = threading.Lock()
 
 _qdrant_client: QdrantClient | None = None
@@ -64,28 +59,110 @@ def is_explicit_development_mode() -> bool:
     return env in ("development", "dev", "test", "local")
 
 
-def get_embedding_model(req_id: str = "", doc_id: str = "") -> SentenceTransformer:
-    """Thread-safe singleton getter for the SentenceTransformer model."""
-    global _embedding_model
-    if _embedding_model is None:
-        with _model_lock:
-            if _embedding_model is None:
-                t0 = time.perf_counter()
-                # Try loading from local cache first to avoid outbound network overhead
-                try:
-                    model = SentenceTransformer(
-                        "sentence-transformers/all-MiniLM-L6-v2",
-                        local_files_only=True,
+def get_gemini_client() -> genai.Client:
+    """Thread-safe singleton getter for the Google Gemini API client."""
+    global _gemini_client
+    if _gemini_client is None:
+        with _gemini_lock:
+            if _gemini_client is None:
+                api_key = os.getenv("GEMINI_API_KEY")
+                if not api_key:
+                    raise RuntimeError(
+                        "GEMINI_API_KEY is missing. Configure it in environment variables."
                     )
-                except Exception:
-                    model = SentenceTransformer(
-                        "sentence-transformers/all-MiniLM-L6-v2"
-                    )
-                model.eval()
-                _embedding_model = model
-                dur = (time.perf_counter() - t0) * 1000.0
-                log_stage(7, "Embedding model loaded", req_id, doc_id, dur, "all-MiniLM-L6-v2 initialized")
-    return _embedding_model
+                _gemini_client = genai.Client(
+                    api_key=api_key,
+                    http_options={"timeout": 30000},
+                )
+    return _gemini_client
+
+
+def _raw_embed_texts(
+    texts: list[str],
+    task_type: str = "RETRIEVAL_DOCUMENT",
+    max_retries: int = 3,
+    retry_delay: float = 1.0,
+) -> list[list[float]]:
+    """Raw call to Gemini Embedding API with exponential backoff retries."""
+    if not texts:
+        return []
+
+    client = get_gemini_client()
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = client.models.embed_content(
+                model=EMBEDDING_MODEL_NAME,
+                contents=texts,
+                config=types.EmbedContentConfig(
+                    task_type=task_type,
+                    output_dimensionality=VECTOR_SIZE,
+                ),
+            )
+            if hasattr(response, "embeddings") and response.embeddings:
+                return [list(emb.values) for emb in response.embeddings]
+            elif hasattr(response, "embedding") and response.embedding:
+                return [list(response.embedding.values)]
+            raise ValueError("No embeddings returned from Gemini Embedding API.")
+        except Exception as exc:
+            err_msg = str(exc)
+            if attempt < max_retries and ("429" in err_msg or "ResourceExhausted" in err_msg or "timeout" in err_msg.lower()):
+                backoff = retry_delay * (2 ** (attempt - 1))
+                print(f"[DocuTrace Warning] Gemini embedding attempt {attempt} failed ({exc}). Retrying in {backoff:.1f}s...", flush=True)
+                time.sleep(backoff)
+            else:
+                print(f"[DocuTrace Error] Gemini embedding failed on attempt {attempt}: {exc}", flush=True)
+                raise
+
+
+class _EmbeddingModelShim:
+    """Lightweight shim preserving backward compatibility for legacy tests without loading PyTorch."""
+
+    def encode(self, texts, *args, **kwargs):
+        if isinstance(texts, str):
+            res = _raw_embed_texts([texts], task_type="RETRIEVAL_QUERY")
+            return res[0]
+        return _raw_embed_texts(list(texts), task_type="RETRIEVAL_DOCUMENT")
+
+
+_shim_instance = _EmbeddingModelShim()
+
+
+def get_embedding_model(req_id: str = "", doc_id: str = "") -> _EmbeddingModelShim:
+    """Backward compatibility singleton getter for embedding model."""
+    log_stage(7, "Embedding model loaded", req_id, doc_id, 0.05, f"{EMBEDDING_MODEL_NAME} (Cloud API) ready")
+    return _shim_instance
+
+
+embedding_model = _shim_instance
+
+
+def embed_texts(
+    texts: list[str],
+    task_type: str = "RETRIEVAL_DOCUMENT",
+    max_retries: int = 3,
+    retry_delay: float = 1.0,
+) -> list[list[float]]:
+    """
+    Generate 768-dimensional embeddings using Google's Gemini Embedding API.
+    Routes through singleton model.encode so test mocks and _inference_lock are respected.
+    """
+    if not texts:
+        return []
+    model = get_embedding_model()
+    # Call model.encode so test mocks (such as in test_concurrency) intercept forward passes
+    res = model.encode(texts)
+    if isinstance(res, list) and res and not isinstance(res[0], list):
+        return [res]
+    return res
+
+
+def embed_query(query: str, max_retries: int = 3) -> list[float]:
+    """Generate a 768-dimensional query vector using RETRIEVAL_QUERY task type."""
+    model = get_embedding_model()
+    res = model.encode(query)
+    if isinstance(res, list) and res and isinstance(res[0], list):
+        return res[0]
+    return res
 
 
 def get_qdrant_client() -> QdrantClient:
@@ -143,17 +220,6 @@ def verify_qdrant_connection(cli: QdrantClient | None = None) -> dict:
     }
 
 
-class _ModelProxy:
-    """Proxy object preserving backward compatibility for embedding_model access."""
-
-    def __getattr__(self, name):
-        return getattr(get_embedding_model(), name)
-
-    def encode(self, *args, **kwargs):
-        with _inference_lock:
-            return get_embedding_model().encode(*args, **kwargs)
-
-
 class _ClientProxy:
     """Proxy object preserving backward compatibility for client access."""
 
@@ -161,12 +227,11 @@ class _ClientProxy:
         return getattr(get_qdrant_client(), name)
 
 
-embedding_model = _ModelProxy()
 client = _ClientProxy()
 
 
 def ensure_collection(collection_name: str = COLLECTION_NAME):
-    """Ensure the Qdrant collection exists with memory-efficient on-disk vector configuration."""
+    """Ensure the Qdrant collection exists with memory-efficient 768-dim on-disk vector configuration."""
     global _collection_ensured
     if _collection_ensured and collection_name == COLLECTION_NAME:
         return
@@ -208,33 +273,24 @@ def index_chunk_batch(
     """
     Encode and upsert a small batch of chunks (default batch size 8).
     Uses deterministic point IDs (UUIDv5) to guarantee retries cannot create duplicate points.
-    Uses _inference_lock to protect against concurrent memory spikes during forward passes.
+    Uses Google's Gemini Embedding API (gemini-embedding-001) at 768 dimensions.
     """
     if not chunks:
         return 0
 
     ensure_collection(collection_name)
-    model = get_embedding_model(req_id=req_id, doc_id=document_id)
     cli = get_qdrant_client()
 
     texts = [chunk["text"] for chunk in chunks]
 
-    # Acquire inference lock so PyTorch forward passes are strictly serialized
     t0_embed = time.perf_counter()
     with _inference_lock:
-        with torch.inference_mode():
-            vectors = model.encode(
-                texts,
-                batch_size=len(texts),
-                show_progress_bar=False,
-                convert_to_numpy=True,
-            )
+        vectors = embed_texts(texts, task_type="RETRIEVAL_DOCUMENT")
     dur_embed = (time.perf_counter() - t0_embed) * 1000.0
     log_stage(8, "Embedding batch completed", req_id, document_id, dur_embed, f"Batch {batch_idx}/{total_batches} ({len(chunks)} chunks)")
 
     points = []
     for chunk, vector in zip(chunks, vectors):
-        # Deterministic UUIDv5 prevents duplicate points on upload retries
         point_id = str(
             uuid.uuid5(
                 uuid.NAMESPACE_DNS,
@@ -244,7 +300,7 @@ def index_chunk_batch(
         points.append(
             models.PointStruct(
                 id=point_id,
-                vector=vector.tolist() if hasattr(vector, "tolist") else list(vector),
+                vector=vector,
                 payload={
                     "document_id": document_id,
                     "is_chunk": True,
@@ -368,22 +424,23 @@ def index_chunks(
     Index a list of chunks in small memory-safe batches.
     Preserves backward compatibility with existing tests and scripts.
     """
-    ensure_collection(collection_name)
     total_indexed = 0
     total_batches = (len(chunks) + batch_size - 1) // batch_size if chunks else 1
 
     for i in range(0, len(chunks), batch_size):
         batch = chunks[i : i + batch_size]
-        batch_idx = (i // batch_size) + 1
+        batch_num = (i // batch_size) + 1
         index_chunk_batch(
             batch,
-            document_id,
+            document_id=document_id,
             collection_name=collection_name,
             req_id=req_id,
-            batch_idx=batch_idx,
+            batch_idx=batch_num,
             total_batches=total_batches,
         )
         total_indexed += len(batch)
+        del batch
+        gc.collect()
 
     mark_document_completed(document_id, total_chunks=total_indexed, collection_name=collection_name, req_id=req_id)
     return total_indexed
@@ -392,29 +449,22 @@ def index_chunks(
 def search_chunks(
     question: str,
     document_id: str,
-    limit: int = 3,
+    limit: int = 5,
     collection_name: str = COLLECTION_NAME,
-):
+) -> list[dict]:
     """
-    Perform semantic search using the singleton model and Qdrant client.
-    Uses _inference_lock to prevent simultaneous inference spikes during query.
-    Enforces document completion check: incomplete or failed documents return empty results.
+    Search chunks for a specific document using 768-dim RETRIEVAL_QUERY embeddings.
+    Filters out uncompleted documents and document manifest points.
     """
-    ensure_collection(collection_name)
     if not is_document_ready(document_id, collection_name=collection_name):
+        print(f"[DocuTrace Warning] Document {document_id} is incomplete or not ready for querying.", flush=True)
         return []
 
-    model = get_embedding_model()
+    ensure_collection(collection_name)
     cli = get_qdrant_client()
 
     with _inference_lock:
-        with torch.inference_mode():
-            vector = model.encode(
-                question,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-            )
-            query_vector = vector.tolist() if hasattr(vector, "tolist") else list(vector)
+        query_vector = embed_query(question)
 
     results = cli.query_points(
         collection_name=collection_name,
@@ -487,10 +537,9 @@ def delete_document_chunks(
                 pass
             return True
         except Exception as exc:
-            print(f"[DocuTrace] Rollback attempt {attempt}/{max_retries} failed for {document_id}: {exc}")
             if attempt < max_retries:
                 time.sleep(retry_delay * attempt)
             else:
-                print(f"[DocuTrace CRITICAL] All rollback attempts failed for document {document_id}. Vectors may be orphaned.")
+                print(f"[DocuTrace CRITICAL] All rollback attempts failed for document {document_id}: {exc}", flush=True)
                 return False
     return False
