@@ -33,6 +33,26 @@ _collection_ensured = False
 _collection_lock = threading.Lock()
 
 
+def log_stage(
+    stage_num: int,
+    stage_name: str,
+    req_id: str = "",
+    doc_id: str = "",
+    duration_ms: float | None = None,
+    detail: str = "",
+) -> None:
+    """Structured timing and lifecycle logging for DocuTrace processing pipeline."""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    dur_str = f" [{duration_ms:.2f}ms]" if duration_ms is not None else ""
+    doc_str = f" doc={doc_id}" if doc_id else ""
+    req_str = f" req={req_id}" if req_id else ""
+    detail_str = f" - {detail}" if detail else ""
+    print(
+        f"[{ts}] [DocuTrace Stage {stage_num}/11: {stage_name}]{req_str}{doc_str}{dur_str}{detail_str}",
+        flush=True,
+    )
+
+
 def is_explicit_development_mode() -> bool:
     """
     Check if the environment is explicitly configured for local development.
@@ -44,12 +64,13 @@ def is_explicit_development_mode() -> bool:
     return env in ("development", "dev", "test", "local")
 
 
-def get_embedding_model() -> SentenceTransformer:
+def get_embedding_model(req_id: str = "", doc_id: str = "") -> SentenceTransformer:
     """Thread-safe singleton getter for the SentenceTransformer model."""
     global _embedding_model
     if _embedding_model is None:
         with _model_lock:
             if _embedding_model is None:
+                t0 = time.perf_counter()
                 # Try loading from local cache first to avoid outbound network overhead
                 try:
                     model = SentenceTransformer(
@@ -62,6 +83,8 @@ def get_embedding_model() -> SentenceTransformer:
                     )
                 model.eval()
                 _embedding_model = model
+                dur = (time.perf_counter() - t0) * 1000.0
+                log_stage(7, "Embedding model loaded", req_id, doc_id, dur, "all-MiniLM-L6-v2 initialized")
     return _embedding_model
 
 
@@ -177,6 +200,10 @@ def index_chunk_batch(
     chunks: list[dict],
     document_id: str,
     collection_name: str = COLLECTION_NAME,
+    req_id: str = "",
+    batch_idx: int = 1,
+    total_batches: int = 1,
+    timings_out: dict | None = None,
 ) -> int:
     """
     Encode and upsert a small batch of chunks (default batch size 8).
@@ -187,12 +214,13 @@ def index_chunk_batch(
         return 0
 
     ensure_collection(collection_name)
-    model = get_embedding_model()
+    model = get_embedding_model(req_id=req_id, doc_id=document_id)
     cli = get_qdrant_client()
 
     texts = [chunk["text"] for chunk in chunks]
 
     # Acquire inference lock so PyTorch forward passes are strictly serialized
+    t0_embed = time.perf_counter()
     with _inference_lock:
         with torch.inference_mode():
             vectors = model.encode(
@@ -201,6 +229,8 @@ def index_chunk_batch(
                 show_progress_bar=False,
                 convert_to_numpy=True,
             )
+    dur_embed = (time.perf_counter() - t0_embed) * 1000.0
+    log_stage(8, "Embedding batch completed", req_id, document_id, dur_embed, f"Batch {batch_idx}/{total_batches} ({len(chunks)} chunks)")
 
     points = []
     for chunk, vector in zip(chunks, vectors):
@@ -226,11 +256,18 @@ def index_chunk_batch(
             )
         )
 
+    t0_upsert = time.perf_counter()
     cli.upsert(
         collection_name=collection_name,
         points=points,
         wait=True,
     )
+    dur_upsert = (time.perf_counter() - t0_upsert) * 1000.0
+    log_stage(9, "Qdrant upsert completed", req_id, document_id, dur_upsert, f"Batch {batch_idx}/{total_batches} ({len(chunks)} points)")
+
+    if timings_out is not None:
+        timings_out["embedding_ms"] = timings_out.get("embedding_ms", 0.0) + dur_embed
+        timings_out["upsert_ms"] = timings_out.get("upsert_ms", 0.0) + dur_upsert
 
     del points
     del vectors
@@ -242,12 +279,14 @@ def mark_document_completed(
     document_id: str,
     total_chunks: int,
     collection_name: str = COLLECTION_NAME,
-) -> None:
+    req_id: str = "",
+) -> float:
     """
     Commit an immutable document manifest point to Qdrant.
     Only called when 100% of PDF chunks have been successfully indexed.
     Ensures queries cannot access incomplete, mid-stream, or failed uploads.
     """
+    t0 = time.perf_counter()
     ensure_collection(collection_name)
     cli = get_qdrant_client()
     manifest_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"manifest:{document_id}"))
@@ -269,6 +308,9 @@ def mark_document_completed(
         ],
         wait=True,
     )
+    dur_manifest = (time.perf_counter() - t0) * 1000.0
+    log_stage(10, "Completion manifest created", req_id, document_id, dur_manifest, f"Total chunks: {total_chunks}")
+    return dur_manifest
 
 
 def is_document_ready(
@@ -320,6 +362,7 @@ def index_chunks(
     document_id: str,
     batch_size: int = 8,
     collection_name: str = COLLECTION_NAME,
+    req_id: str = "",
 ) -> int:
     """
     Index a list of chunks in small memory-safe batches.
@@ -327,13 +370,22 @@ def index_chunks(
     """
     ensure_collection(collection_name)
     total_indexed = 0
+    total_batches = (len(chunks) + batch_size - 1) // batch_size if chunks else 1
 
     for i in range(0, len(chunks), batch_size):
         batch = chunks[i : i + batch_size]
-        index_chunk_batch(batch, document_id, collection_name=collection_name)
+        batch_idx = (i // batch_size) + 1
+        index_chunk_batch(
+            batch,
+            document_id,
+            collection_name=collection_name,
+            req_id=req_id,
+            batch_idx=batch_idx,
+            total_batches=total_batches,
+        )
         total_indexed += len(batch)
 
-    mark_document_completed(document_id, total_chunks=total_indexed, collection_name=collection_name)
+    mark_document_completed(document_id, total_chunks=total_indexed, collection_name=collection_name, req_id=req_id)
     return total_indexed
 
 

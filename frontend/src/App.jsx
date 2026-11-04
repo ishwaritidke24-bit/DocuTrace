@@ -52,6 +52,7 @@ const API_BASE_URL = (
 
 const API = {
   upload: `${API_BASE_URL}/upload`,
+  uploadStatus: (id) => `${API_BASE_URL}/upload/status/${id}`,
   query: `${API_BASE_URL}/query`,
 };
 
@@ -571,6 +572,9 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadState, setUploadState] = useState('idle');
+  const [uploadStage, setUploadStage] = useState('');
+  const [uploadMessage, setUploadMessage] = useState('');
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [queryState, setQueryState] = useState('idle');
 
   const [documentId, setDocumentId] = useState('');
@@ -884,12 +888,16 @@ export default function App() {
   }, [documentId]);
 
   /*
-   * PDF upload and indexing.
+   * PDF upload and indexing with live stage-by-stage polling.
    */
   const uploadFile = async (file) => {
     if (!file) return;
+    if (uploadState === 'uploading') return; // Prevent duplicate concurrent upload
 
     setNotice('');
+    setUploadStage('uploading');
+    setUploadMessage('Preparing PDF for upload...');
+    setUploadProgress(null);
 
     if (!file.name.toLowerCase().endsWith('.pdf')) {
       setUploadState('error');
@@ -899,9 +907,7 @@ export default function App() {
 
     if (file.size > 10 * 1024 * 1024) {
       setUploadState('error');
-      setNotice(
-        'This file is larger than 10 MB. Choose a smaller PDF.'
-      );
+      setNotice('This file is larger than 10 MB. Choose a smaller PDF.');
       return;
     }
 
@@ -914,77 +920,129 @@ export default function App() {
     setQuestion('');
     setQueryState('idle');
 
+    // 45-second timeout for the initial upload network handshake
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 45000);
+
     try {
       const formData = new FormData();
       formData.append('file', file);
 
-      const response = await fetch(API.upload, {
+      setUploadMessage('Uploading PDF bytes to server...');
+
+      // Request background processing so Render's 100s proxy timeout is never hit
+      const response = await fetch(`${API.upload}?background=true`, {
         method: 'POST',
         body: formData,
+        signal: controller.signal,
       });
+      clearTimeout(timeoutId);
 
       const data = await response.json().catch(() => ({}));
-
-      // Correctly log the upload response here.
-      console.log(
-        '[DocuTrace] UPLOAD response:',
-        JSON.stringify(data, null, 2)
-      );
+      console.log('[DocuTrace] UPLOAD response:', JSON.stringify(data, null, 2));
 
       if (!response.ok) {
         throw new Error(
-          data.detail ||
-          data.message ||
-          `Upload failed (${response.status}).`
+          data.detail || data.message || `Upload failed (${response.status}).`
         );
       }
 
-      const id =
-        data.document_id ??
-        data.documentId ??
-        data.id;
-
+      const id = data.document_id ?? data.documentId ?? data.id;
       if (!id) {
-        throw new Error(
-          'The upload succeeded, but the API did not return a document_id.'
-        );
+        throw new Error('The upload was received, but no document_id was assigned.');
       }
 
       setDocumentId(String(id));
       setDocumentName(file.name);
       setDocumentSize(file.size);
 
-      setChunksIndexed(
-        data.chunks_indexed ??
-        data.chunks ??
-        null
-      );
+      // If backend processed synchronously and returned chunks_indexed immediately
+      if (data.status === 'completed' || (data.chunks_indexed != null && data.status !== 'processing')) {
+        setChunksIndexed(data.chunks_indexed ?? data.chunks ?? null);
+        setUploadStage('completed');
+        setUploadMessage('Upload successful!');
+        setUploadState('success');
+        setQueryState('idle');
+        setNotice('');
+        window.setTimeout(() => { questionInputRef.current?.focus(); }, 180);
+        return;
+      }
 
-      setUploadState('success');
-      setQueryState('idle');
-      setNotice('');
+      // Otherwise, poll /upload/status/:id for stage-by-stage real-time progress
+      setUploadStage('extracting');
+      setUploadMessage('Processing document in background...');
 
-      window.setTimeout(() => {
-        questionInputRef.current?.focus();
-      }, 180);
+      let pollAttempts = 0;
+      const maxPollAttempts = 180; // 180 * 1000ms = 3 minutes max polling window
+      let completed = false;
+
+      while (pollAttempts < maxPollAttempts && !completed) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        pollAttempts++;
+
+        try {
+          const statusRes = await fetch(API.uploadStatus(id), {
+            signal: AbortSignal.timeout(8000),
+          });
+
+          if (!statusRes.ok) {
+            if (statusRes.status === 404) continue;
+            const errData = await statusRes.json().catch(() => ({}));
+            throw new Error(errData.detail || errData.message || `Status check failed (${statusRes.status})`);
+          }
+
+          const statusData = await statusRes.json();
+          console.log(`[DocuTrace poll #${pollAttempts}] stage=${statusData.stage}`, statusData);
+
+          if (statusData.stage) setUploadStage(statusData.stage);
+          if (statusData.message) setUploadMessage(statusData.message);
+          if (statusData.progress) setUploadProgress(statusData.progress);
+
+          if (statusData.status === 'completed') {
+            completed = true;
+            setChunksIndexed(statusData.chunks_indexed ?? null);
+            setUploadStage('completed');
+            setUploadMessage('Upload successful!');
+            setUploadState('success');
+            setQueryState('idle');
+            setNotice('');
+            window.setTimeout(() => { questionInputRef.current?.focus(); }, 180);
+            return;
+          }
+
+          if (statusData.status === 'failed') {
+            throw new Error(statusData.error || statusData.detail || statusData.message || 'PDF processing failed.');
+          }
+        } catch (pollErr) {
+          if (pollErr.name === 'TimeoutError' || pollErr.message?.includes('aborted')) {
+            // Transient timeout during polling, continue next iteration
+            continue;
+          }
+          throw pollErr;
+        }
+      }
+
+      if (!completed) {
+        throw new Error('PDF processing timed out. Please try uploading again or using a smaller PDF.');
+      }
+
     } catch (error) {
+      clearTimeout(timeoutId);
       console.error('[DocuTrace] Upload failed:', error);
-
       setUploadState('error');
+      setUploadStage('failed');
+
       const msg = error?.message || '';
       if (
         msg.includes('Failed to fetch') ||
         msg.includes('NetworkError') ||
         msg.includes('504') ||
-        msg.includes('502')
+        msg.includes('502') ||
+        error?.name === 'AbortError'
       ) {
-        setNotice(
-          'Backend is currently unreachable or waking up from sleep. Please wait a moment and try again.'
-        );
+        setNotice('Backend is currently unreachable or waking up from sleep. Please click "Retry" below.');
       } else {
-        setNotice(
-          msg || 'Could not upload this PDF. Please check the backend connection.'
-        );
+        setNotice(msg || 'Could not upload this PDF. Please check the backend connection.');
       }
     }
   };
@@ -1461,14 +1519,20 @@ export default function App() {
             <div className="workbench-status">
               <span
                 className={`status-point ${
-                  uploadState === 'success' ? 'status-live' : ''
+                  uploadState === 'success' ? 'status-live' : uploadState === 'uploading' ? 'status-live' : ''
                 }`}
               />
 
               {uploadState === 'success'
                 ? 'PDF READY TO AUDIT'
                 : uploadState === 'uploading'
-                  ? 'INDEXING PAGES…'
+                  ? (uploadStage === 'extracting'
+                      ? 'EXTRACTING PAGES…'
+                      : uploadStage === 'embedding'
+                        ? 'GENERATING EMBEDDINGS…'
+                        : uploadStage === 'finalizing'
+                          ? 'FINALIZING VECTORS…'
+                          : 'PROCESSING PDF…')
                   : 'WAITING FOR PDF'}
             </div>
 
@@ -1550,13 +1614,17 @@ export default function App() {
 
                   <span className="upload-title">
                     {uploadState === 'uploading'
-                      ? 'Indexing your PDF…'
+                      ? (uploadMessage || 'Processing your PDF…')
                       : 'Drop your PDF here'}
                   </span>
 
                   <span className="upload-copy">
                     {uploadState === 'uploading'
-                      ? 'Mapping sentences and page numbers.'
+                      ? (uploadProgress?.pages_total
+                          ? `Page ${uploadProgress.pages_extracted || 0} of ${uploadProgress.pages_total} • ${uploadProgress.chunks_indexed || 0} chunks indexed`
+                          : (uploadStage === 'embedding'
+                              ? 'Encoding text into vector embeddings…'
+                              : 'Mapping sentences and page numbers.'))
                       : 'Contracts, compliance filings, or reports.'}
                   </span>
 

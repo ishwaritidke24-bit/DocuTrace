@@ -39,6 +39,7 @@ from search_engine import (
     get_qdrant_client,
     mark_document_completed,
     is_document_ready,
+    log_stage,
 )
 from fastapi.responses import JSONResponse
 
@@ -134,6 +135,68 @@ def get_query_semaphore() -> threading.BoundedSemaphore:
 def get_upload_lock() -> threading.Lock:
     """Obtain the upload concurrency lock."""
     return _upload_lock
+
+
+# In-memory registry for tracking live upload jobs and multi-stage status
+_upload_jobs: dict[str, dict] = {}
+_jobs_lock = threading.Lock()
+
+
+def get_upload_job(document_id: str) -> dict | None:
+    """Retrieve a copy of the live upload job record."""
+    with _jobs_lock:
+        job = _upload_jobs.get(document_id)
+        return dict(job) if job is not None else None
+
+
+def update_upload_job(document_id: str, **kwargs) -> None:
+    """Thread-safe update of an active upload job's stage, progress, or timings."""
+    with _jobs_lock:
+        if document_id in _upload_jobs:
+            job = _upload_jobs[document_id]
+            for key, val in kwargs.items():
+                if key == "progress" and isinstance(val, dict):
+                    job.setdefault("progress", {}).update(val)
+                elif key == "timings" and isinstance(val, dict):
+                    job.setdefault("timings", {}).update(val)
+                else:
+                    job[key] = val
+            job["updated_at"] = time.time()
+
+
+def register_upload_job(document_id: str, filename: str, req_id: str = "") -> dict:
+    """Register a new asynchronous background upload job."""
+    job = {
+        "document_id": document_id,
+        "req_id": req_id,
+        "filename": filename,
+        "status": "processing",
+        "stage": "uploading",
+        "message": "Upload received. Initializing processing...",
+        "progress": {
+            "pages_total": 0,
+            "pages_extracted": 0,
+            "chunks_total": 0,
+            "chunks_indexed": 0,
+            "current_batch": 0,
+            "total_batches": 0,
+        },
+        "timings": {
+            "received_at": time.time(),
+        },
+        "chunks_indexed": 0,
+        "error": None,
+        "created_at": time.time(),
+        "updated_at": time.time(),
+    }
+    with _jobs_lock:
+        # Prune jobs older than 1 hour to prevent unbounded memory growth
+        cutoff = time.time() - 3600
+        expired = [k for k, v in _upload_jobs.items() if v.get("created_at", 0) < cutoff]
+        for k in expired:
+            _upload_jobs.pop(k, None)
+        _upload_jobs[document_id] = job
+    return job
 
 # Retrieval settings
 RETRIEVAL_LIMIT = 8
@@ -661,6 +724,8 @@ def _stream_and_index_pdf(
     max_chunks: int = MAX_CHUNKS,
     start_time: float | None = None,
     timeout_seconds: float = UPLOAD_TIMEOUT_SECONDS,
+    req_id: str = "",
+    timings_out: dict | None = None,
 ) -> int:
     """
     Incrementally extract text and index chunks page-by-page in small batches.
@@ -669,21 +734,46 @@ def _stream_and_index_pdf(
     """
     total_indexed = 0
     batch = []
+    page_count = len(document)
+    extract_time_acc = 0.0
 
-    for page_number in range(len(document)):
+    update_upload_job(
+        document_id,
+        stage="extracting",
+        message=f"Extracting text from {page_count} pages...",
+        progress={"pages_total": page_count, "pages_extracted": 0, "chunks_indexed": 0},
+    )
+
+    for page_number in range(page_count):
         if start_time is not None and (time.time() - start_time) > timeout_seconds:
             raise HTTPException(
                 status_code=504,
                 detail="PDF processing timed out. Please try uploading a smaller document.",
             )
 
+        t0_page = time.perf_counter()
         page = document[page_number]
         # sort=True requests text in a more natural reading order.
         page_text = page.get_text("text", sort=True).strip()
+        dur_page = (time.perf_counter() - t0_page) * 1000.0
+        extract_time_acc += dur_page
+
+        log_stage(5, "Page extraction completed", req_id, document_id, dur_page, f"Page {page_number + 1}/{page_count} ({len(page_text)} chars)")
+        update_upload_job(
+            document_id,
+            stage="extracting",
+            message=f"Extracted page {page_number + 1} of {page_count}...",
+            progress={"pages_total": page_count, "pages_extracted": page_number + 1, "chunks_indexed": total_indexed},
+        )
+
         if not page_text:
             continue
 
+        t0_chunk = time.perf_counter()
         page_chunks = chunk_text(page_text)
+        dur_chunk = (time.perf_counter() - t0_chunk) * 1000.0
+        log_stage(6, "Text chunking completed", req_id, document_id, dur_chunk, f"Page {page_number + 1}: {len(page_chunks)} chunks")
+
         for chunk_number, chunk in enumerate(page_chunks, start=1):
             batch.append({
                 "page": page_number + 1,
@@ -697,7 +787,23 @@ def _stream_and_index_pdf(
                         status_code=413,
                         detail=f"PDF exceeds the maximum chunk limit of {max_chunks} chunks. Please upload a smaller document.",
                     )
-                index_chunk_batch(batch, document_id)
+                batch_num = (total_indexed // batch_size) + 1
+                update_upload_job(
+                    document_id,
+                    stage="embedding",
+                    message=f"Generating embeddings & indexing batch {batch_num}...",
+                    progress={"pages_total": page_count, "pages_extracted": page_number + 1, "chunks_indexed": total_indexed, "current_batch": batch_num},
+                )
+                try:
+                    index_chunk_batch(
+                        batch,
+                        document_id,
+                        req_id=req_id,
+                        batch_idx=batch_num,
+                        timings_out=timings_out,
+                    )
+                except TypeError:
+                    index_chunk_batch(batch, document_id)
                 total_indexed += len(batch)
                 batch.clear()
 
@@ -707,9 +813,28 @@ def _stream_and_index_pdf(
                 status_code=413,
                 detail=f"PDF exceeds the maximum chunk limit of {max_chunks} chunks. Please upload a smaller document.",
             )
-        index_chunk_batch(batch, document_id)
+        batch_num = (total_indexed // batch_size) + 1
+        update_upload_job(
+            document_id,
+            stage="embedding",
+            message=f"Generating embeddings & indexing final batch ({len(batch)} chunks)...",
+            progress={"pages_total": page_count, "pages_extracted": page_count, "chunks_indexed": total_indexed, "current_batch": batch_num},
+        )
+        try:
+            index_chunk_batch(
+                batch,
+                document_id,
+                req_id=req_id,
+                batch_idx=batch_num,
+                timings_out=timings_out,
+            )
+        except TypeError:
+            index_chunk_batch(batch, document_id)
         total_indexed += len(batch)
         batch.clear()
+
+    if timings_out is not None:
+        timings_out["extraction_ms"] = round(extract_time_acc, 2)
 
     return total_indexed
 
@@ -718,12 +843,20 @@ def process_pdf_upload(
     content: bytes,
     filename: str,
     document_id: str | None = None,
+    req_id: str = "",
 ) -> dict:
     """
     Validate, stream, and index an uploaded PDF document.
     Releases raw bytes and PDF document resources promptly to stay within memory limits.
     Prevents stale chunks on re-upload and marks document completed via manifest.
     """
+    if not req_id:
+        req_id = str(uuid.uuid4())[:8]
+
+    t0_req = time.perf_counter()
+    log_stage(1, "Request received", req_id, document_id or "", None, f"File: {filename} ({len(content)} bytes)")
+
+    t0_val = time.perf_counter()
     if not filename or not filename.lower().endswith(".pdf"):
         raise HTTPException(
             status_code=400,
@@ -741,6 +874,7 @@ def process_pdf_upload(
             status_code=400,
             detail="The uploaded file is not a valid PDF.",
         )
+    dur_val = (time.perf_counter() - t0_val) * 1000.0
 
     document = None
     if not document_id:
@@ -749,8 +883,11 @@ def process_pdf_upload(
         # Re-upload: purge any existing chunks and manifest to prevent stale chunks
         delete_document_chunks(document_id)
 
+    log_stage(3, "File validation completed", req_id, document_id, dur_val, f"Validation passed ({len(content)} bytes)")
+
     indexed_count = 0
     start_time = time.time()
+    t0_open = time.perf_counter()
 
     try:
         try:
@@ -766,6 +903,9 @@ def process_pdf_upload(
             ) from exc
         finally:
             del content  # Immediately free raw bytes buffer
+
+        dur_open = (time.perf_counter() - t0_open) * 1000.0
+        log_stage(4, "PDF opened", req_id, document_id, dur_open, f"{len(document)} pages detected")
 
         if document.is_encrypted:
             raise HTTPException(
@@ -786,6 +926,16 @@ def process_pdf_upload(
                 detail=f"PDF exceeds the maximum limit of {MAX_PDF_PAGES} pages (uploaded file has {page_count} pages).",
             )
 
+        timings = {
+            "validation_ms": round(dur_val, 2),
+            "pdf_opened_ms": round(dur_open, 2),
+            "extraction_ms": 0.0,
+            "embedding_ms": 0.0,
+            "upsert_ms": 0.0,
+            "manifest_ms": 0.0,
+            "total_duration_ms": 0.0,
+        }
+
         # Process incrementally in batches of 8 with deadline checking
         indexed_count = _stream_and_index_pdf(
             document,
@@ -794,6 +944,8 @@ def process_pdf_upload(
             MAX_CHUNKS,
             start_time=start_time,
             timeout_seconds=UPLOAD_TIMEOUT_SECONDS,
+            req_id=req_id,
+            timings_out=timings,
         )
 
         if indexed_count == 0:
@@ -803,9 +955,39 @@ def process_pdf_upload(
             )
 
         # Commit document manifest: marks document as complete and ready for querying
-        mark_document_completed(document_id, total_chunks=indexed_count)
+        update_upload_job(
+            document_id,
+            stage="finalizing",
+            message="Writing completion manifest...",
+            progress={"chunks_indexed": indexed_count},
+        )
+        try:
+            dur_manifest = mark_document_completed(document_id, total_chunks=indexed_count, req_id=req_id)
+        except TypeError:
+            dur_manifest = mark_document_completed(document_id, total_chunks=indexed_count)
+        timings["manifest_ms"] = round(dur_manifest, 2)
 
-    except HTTPException:
+        total_dur = (time.perf_counter() - t0_req) * 1000.0
+        timings["total_duration_ms"] = round(total_dur, 2)
+        log_stage(11, "Upload response returned", req_id, document_id, total_dur, f"Successfully indexed {indexed_count} chunks")
+
+        update_upload_job(
+            document_id,
+            status="completed",
+            stage="completed",
+            message="Upload successful!",
+            chunks_indexed=indexed_count,
+            timings=timings,
+        )
+
+    except HTTPException as exc:
+        update_upload_job(
+            document_id,
+            status="failed",
+            stage="failed",
+            error=exc.detail,
+            message=exc.detail,
+        )
         try:
             delete_document_chunks(document_id)
         except Exception:
@@ -813,6 +995,13 @@ def process_pdf_upload(
         raise
     except Exception as exc:
         print("[DocuTrace] Upload failed:", repr(exc))
+        update_upload_job(
+            document_id,
+            status="failed",
+            stage="failed",
+            error=str(exc),
+            message="Could not index the PDF.",
+        )
         try:
             delete_document_chunks(document_id)
         except Exception:
@@ -840,6 +1029,7 @@ def process_pdf_upload(
         "filename": filename,
         "document_id": document_id,
         "chunks_indexed": indexed_count,
+        "timings": timings,
     }
 
 
@@ -959,34 +1149,124 @@ def health_check():
 
 
 @app.post("/upload")
-def upload_pdf(file: UploadFile = File(...)):
-    # Serialize concurrent upload processing in worker thread without blocking the FastAPI event loop
+def upload_pdf(file: UploadFile = File(...), background: bool = False):
+    """
+    Handle PDF upload.
+    Supports both synchronous processing (default for testing/scripts)
+    and asynchronous background processing (?background=true for UI with status polling).
+    """
+    req_id = str(uuid.uuid4())[:8]
+    log_stage(1, "Request received", req_id, "", None, f"File: {file.filename or 'unnamed'} (background={background})")
+
+    # Read the raw bytes safely from underlying file handle
+    try:
+        if hasattr(file, "file") and hasattr(file.file, "read"):
+            content = file.file.read(MAX_PDF_SIZE + 1)
+        else:
+            content = file.file.read()
+    finally:
+        try:
+            if hasattr(file, "file") and hasattr(file.file, "close"):
+                file.file.close()
+            else:
+                file.close()
+        except Exception:
+            pass
+
+    filename = file.filename or ""
+
+    # Fast validation before dispatching to background or lock
+    if not filename or not filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a PDF file.",
+        )
+
+    if len(content) > MAX_PDF_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail="PDF must be 10 MB or smaller.",
+        )
+
+    if len(content) < 4 or b"%PDF-" not in content[:1024]:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file is not a valid PDF.",
+        )
+
+    document_id = str(uuid.uuid4())
+
+    if background:
+        # Register the upload job
+        register_upload_job(document_id, filename, req_id)
+
+        def _run_bg_upload():
+            t0_lock = time.perf_counter()
+            if not _upload_lock.acquire(blocking=True, timeout=UPLOAD_TIMEOUT_SECONDS):
+                update_upload_job(
+                    document_id,
+                    status="failed",
+                    stage="failed",
+                    error="Server busy: upload lock could not be acquired within deadline.",
+                    message="Server busy. Please try uploading again shortly.",
+                )
+                return
+
+            dur_lock = (time.perf_counter() - t0_lock) * 1000.0
+            log_stage(2, "Upload lock acquired", req_id, document_id, dur_lock, "Background worker acquired upload lock")
+            try:
+                process_pdf_upload(content, filename, document_id=document_id, req_id=req_id)
+            except Exception as exc:
+                print(f"[DocuTrace] Background upload job {document_id} failed: {exc}")
+            finally:
+                _upload_lock.release()
+
+        bg_thread = threading.Thread(target=_run_bg_upload, daemon=True)
+        bg_thread.start()
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "message": "PDF upload accepted. Processing started.",
+                "document_id": document_id,
+                "status": "processing",
+                "stage": "uploading",
+                "filename": filename,
+            },
+        )
+
+    # Synchronous processing path
+    t0_lock = time.perf_counter()
     if not _upload_lock.acquire(blocking=True, timeout=30.0):
         raise HTTPException(
             status_code=429,
             detail="The server is busy processing another document upload. Please try again shortly.",
         )
 
+    dur_lock = (time.perf_counter() - t0_lock) * 1000.0
+    log_stage(2, "Upload lock acquired", req_id, document_id, dur_lock, "Synchronous request acquired upload lock")
     try:
-        # Read the raw bytes safely from underlying file handle
-        try:
-            if hasattr(file, "file") and hasattr(file.file, "read"):
-                content = file.file.read(MAX_PDF_SIZE + 1)
-            else:
-                content = file.file.read()
-        finally:
-            try:
-                if hasattr(file, "file") and hasattr(file.file, "close"):
-                    file.file.close()
-                else:
-                    file.close()
-            except Exception:
-                pass
-
-        return process_pdf_upload(content, file.filename or "")
-
+        return process_pdf_upload(content, filename, document_id=document_id, req_id=req_id)
     finally:
         _upload_lock.release()
+
+
+@app.get("/upload/status/{document_id}")
+def get_upload_status(document_id: str):
+    """Query live stage-by-stage processing progress and metrics for an uploaded document."""
+    job = get_upload_job(document_id)
+    if not job:
+        # Check if document was completed previously and exists in Qdrant
+        if is_document_ready(document_id):
+            return {
+                "document_id": document_id,
+                "status": "completed",
+                "stage": "completed",
+                "message": "Document is indexed and ready for querying.",
+                "chunks_indexed": None,
+            }
+        raise HTTPException(status_code=404, detail="Upload job not found.")
+    return job
 
 
 @app.post("/query")
