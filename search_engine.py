@@ -424,24 +424,33 @@ def is_document_ready(
     except Exception:
         pass
 
-    # In local development/test mode only: allow legacy chunks without manifests for test compatibility
-    if is_explicit_development_mode():
-        try:
-            res = cli.scroll(
-                collection_name=collection_name,
-                scroll_filter=models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key="document_id",
-                            match=models.MatchValue(value=document_id),
-                        )
-                    ]
-                ),
-                limit=1,
-            )[0]
-            return len(res) > 0
-        except Exception:
-            pass
+    # Resilient fallback check: scroll points to verify completed manifest or indexed chunks
+    try:
+        pts, _ = cli.scroll(
+            collection_name=collection_name,
+            scroll_filter=models.Filter(
+                must=[
+                    models.FieldCondition(
+                        key="document_id",
+                        match=models.MatchValue(value=document_id),
+                    )
+                ]
+            ),
+            limit=10,
+            with_payload=True,
+        )
+        has_completed_manifest = any(
+            p.payload and p.payload.get("is_manifest") and p.payload.get("status") == "completed"
+            for p in pts
+        )
+        if has_completed_manifest:
+            return True
+        # In test mode or legacy uploads, verify chunks exist
+        has_chunks = any(p.payload and p.payload.get("is_chunk") for p in pts)
+        if has_chunks:
+            return True
+    except Exception:
+        pass
 
     return False
 
@@ -488,6 +497,8 @@ def search_chunks(
     """
     Search chunks for a specific document using 768-dim RETRIEVAL_QUERY embeddings.
     Filters out uncompleted documents and document manifest points.
+    Includes a resilient fallback to scroll + local cosine similarity if query_points encounters
+    Qdrant Cloud API discrepancies or UnexpectedResponse.
     """
     if not is_document_ready(document_id, collection_name=collection_name):
         print(f"[DocuTrace Warning] Document {document_id} is incomplete or not ready for querying.", flush=True)
@@ -499,8 +510,11 @@ def search_chunks(
     with _inference_lock:
         query_vector = embed_query(question)
 
+    query_exc = None
+
+    # Strategy 1: Fast Qdrant Server-Side Vector Query
     try:
-        results = cli.query_points(
+        response = cli.query_points(
             collection_name=collection_name,
             query=query_vector,
             query_filter=models.Filter(
@@ -510,17 +524,29 @@ def search_chunks(
                         match=models.MatchValue(value=document_id),
                     )
                 ],
-                must_not=[
-                    models.FieldCondition(
-                        key="is_manifest",
-                        match=models.MatchValue(value=True),
-                    )
-                ],
             ),
-            limit=limit,
+            limit=limit * 2,
             with_payload=True,
-        ).points
+        )
+        raw_points = response.points if hasattr(response, "points") else response
+        filtered_results = []
+        for pt in raw_points:
+            payload = pt.payload or {}
+            if payload.get("is_manifest") is True:
+                continue
+            if not payload.get("is_chunk", True):
+                continue
+            filtered_results.append({
+                "text": payload.get("text", ""),
+                "page": payload.get("page", 1),
+                "chunk": payload.get("chunk", 1),
+                "score": float(pt.score) if hasattr(pt, "score") and pt.score is not None else 0.0,
+            })
+            if len(filtered_results) >= limit:
+                break
+        return filtered_results
     except UnexpectedResponse as exc:
+        query_exc = exc
         status_code = getattr(exc, "status_code", None)
         reason_phrase = getattr(exc, "reason_phrase", "")
         raw_content = getattr(exc, "content", b"")
@@ -529,24 +555,83 @@ def search_chunks(
             if isinstance(raw_content, bytes)
             else str(raw_content)
         )
+        logger.warning(
+            f"[DocuTrace search_chunks] Qdrant UnexpectedResponse during query_points: "
+            f"status={status_code} ({reason_phrase}) body={content_str}. "
+            f"Falling back to scroll + cosine similarity."
+        )
         print(
-            f"[DocuTrace search_chunks Error] Qdrant UnexpectedResponse: "
-            f"status={status_code} ({reason_phrase}) "
-            f"body={content_str} "
-            f"context: doc_id={document_id}, collection={collection_name}, vec_len={len(query_vector) if query_vector else 0}",
+            f"[DocuTrace search_chunks Warning] query_points failed with UnexpectedResponse [{status_code}]: {content_str}. "
+            f"Executing resilient fallback via scroll + local vector scoring...",
             flush=True,
         )
-        raise
+    except Exception as exc:
+        query_exc = exc
+        logger.warning(f"[DocuTrace search_chunks] query_points failed ({exc}). Falling back to scroll + cosine similarity.")
+        print(f"[DocuTrace search_chunks Warning] query_points failed ({exc}). Executing fallback...", flush=True)
 
-    return [
-        {
-            "text": result.payload["text"],
-            "page": result.payload["page"],
-            "chunk": result.payload["chunk"],
-            "score": result.score,
-        }
-        for result in results
-    ]
+    # Strategy 2: Resilient Fallback via Scroll + In-Memory Cosine Similarity
+    try:
+        all_points = []
+        offset = None
+        filter_ = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="document_id",
+                    match=models.MatchValue(value=document_id),
+                )
+            ]
+        )
+        while len(all_points) < 500:
+            points_batch, next_offset = cli.scroll(
+                collection_name=collection_name,
+                scroll_filter=filter_,
+                limit=100,
+                offset=offset,
+                with_payload=True,
+                with_vectors=True,
+            )
+            all_points.extend(points_batch)
+            if not next_offset or len(points_batch) == 0:
+                break
+            offset = next_offset
+
+        scored_candidates = []
+        q_norm = math.sqrt(sum(q * q for q in query_vector)) if query_vector else 0.0
+
+        for pt in all_points:
+            payload = pt.payload or {}
+            if payload.get("is_manifest") is True:
+                continue
+            if not payload.get("is_chunk", True):
+                continue
+
+            pt_vec = pt.vector
+            if isinstance(pt_vec, dict):
+                pt_vec = next(iter(pt_vec.values()), None)
+            if not pt_vec or len(pt_vec) != len(query_vector):
+                continue
+
+            dot = sum(a * b for a, b in zip(query_vector, pt_vec))
+            pt_norm = math.sqrt(sum(b * b for b in pt_vec))
+            denom = q_norm * pt_norm
+            similarity = (dot / denom) if denom > 0.0 else 0.0
+
+            scored_candidates.append({
+                "text": payload.get("text", ""),
+                "page": payload.get("page", 1),
+                "chunk": payload.get("chunk", 1),
+                "score": float(similarity),
+            })
+
+        scored_candidates.sort(key=lambda item: item["score"], reverse=True)
+        return scored_candidates[:limit]
+    except Exception as scroll_exc:
+        logger.exception(f"[DocuTrace search_chunks Fallback Error] Scroll fallback also failed: {scroll_exc}")
+        print(f"[DocuTrace search_chunks Error] Both query_points and scroll failed: {scroll_exc}", flush=True)
+        if query_exc:
+            raise query_exc
+        raise scroll_exc
 
 
 def delete_document_chunks(

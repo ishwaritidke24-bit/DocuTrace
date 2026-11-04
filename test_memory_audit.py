@@ -93,7 +93,6 @@ def run_audit():
         return vecs
 
     search_engine.get_embedding_model().encode = smart_mock_encode
-    search_engine.get_embedding_model().encode = lambda texts, *args, **kwargs: [[0.01] * 768 for _ in texts]
     with unittest.mock.patch("main.generate_answer", side_effect=mock_generate_answer):
         # 1. Small PDF Upload (test_sample.pdf)
         with open("test_sample.pdf", "rb") as f:
