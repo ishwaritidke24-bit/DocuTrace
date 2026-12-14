@@ -84,9 +84,14 @@ async def lifespan(app: FastAPI):
                 f"latency: {status['latency_ms']}ms)."
             )
         except Exception as exc:
-            raise RuntimeError(
-                f"Production configuration error: Qdrant Cloud connection check failed: {exc}"
-            ) from exc
+            # Log the error and keep the server alive so /health/live stays 200
+            # and /health/ready reports 503 with the exact Qdrant error instead of
+            # crashing Uvicorn with exit status 3 in a Render restart loop.
+            print(
+                f"[DocuTrace ERROR] Qdrant Cloud connection check failed during startup: {exc}. "
+                "Server will start in degraded mode; /health/ready will report 503 until Qdrant Cloud is reachable.",
+                flush=True,
+            )
     else:
         print("[DocuTrace] Running in explicit development mode. Local embedded Qdrant (./qdrant_data) permitted.")
         try:
