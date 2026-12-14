@@ -51,6 +51,8 @@ const API_BASE_URL = (
 ).replace(/\/+$/, '');
 
 const API = {
+  healthLive: `${API_BASE_URL}/health/live`,
+  healthReady: `${API_BASE_URL}/health/ready`,
   upload: `${API_BASE_URL}/upload`,
   uploadStatus: (id) => `${API_BASE_URL}/upload/status/${id}`,
   query: `${API_BASE_URL}/query`,
@@ -586,6 +588,7 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [notice, setNotice] = useState('');
   const [activeNav, setActiveNav] = useState('top');
+  const lastFileRef = useRef(null);
 
   useEffect(() => {
     const reduceMotion = window.matchMedia(
@@ -888,15 +891,102 @@ export default function App() {
   }, [documentId]);
 
   /*
+   * Verify backend liveness and readiness before uploading.
+   * Distinguishes a sleeping/unreachable backend from server/database errors.
+   */
+  const ensureBackendReady = async () => {
+    const createTypedError = (message, kind) => {
+      const err = new Error(message);
+      err.kind = kind;
+      return err;
+    };
+
+    let liveOk = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (attempt === 1) {
+          setUploadMessage('Backend is waking up from sleep, please wait…');
+        }
+        const liveRes = await fetch(API.healthLive, {
+          signal: AbortSignal.timeout(attempt === 0 ? 6000 : 25000),
+        });
+        if (liveRes.ok) {
+          liveOk = true;
+          break;
+        }
+        if ([502, 503, 504].includes(liveRes.status) && attempt === 0) {
+          continue;
+        }
+        throw createTypedError(
+          `Backend server returned HTTP ${liveRes.status} during health check.`,
+          liveRes.status === 502 || liveRes.status === 503 ? 'sleeping' : 'server_error'
+        );
+      } catch (err) {
+        if (err.kind) throw err;
+        const msg = err?.message || '';
+        const isWakeupError =
+          err.name === 'TimeoutError' ||
+          err.name === 'AbortError' ||
+          msg.includes('Failed to fetch') ||
+          msg.includes('NetworkError');
+        if (isWakeupError && attempt === 0) {
+          continue;
+        }
+        if (isWakeupError) {
+          throw createTypedError(
+            'Backend is currently unreachable or waking up from sleep. Click "Retry" below.',
+            'sleeping'
+          );
+        }
+        throw err;
+      }
+    }
+
+    if (!liveOk) {
+      throw createTypedError(
+        'Backend is currently unreachable or waking up from sleep. Click "Retry" below.',
+        'sleeping'
+      );
+    }
+
+    try {
+      const readyRes = await fetch(API.healthReady, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!readyRes.ok) {
+        const readyData = await readyRes.json().catch(() => ({}));
+        const qdrantErr = readyData?.qdrant?.error;
+        const detail = qdrantErr
+          ? `Vector database (Qdrant) is unavailable: ${qdrantErr}`
+          : readyData?.detail || `Backend readiness check failed (HTTP ${readyRes.status}).`;
+        throw createTypedError(detail, 'server_error');
+      }
+    } catch (err) {
+      if (err.kind) throw err;
+      if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+        throw createTypedError(
+          'Backend readiness check timed out while verifying database connectivity.',
+          'timeout'
+        );
+      }
+      throw createTypedError(
+        err?.message || 'Unable to verify backend readiness.',
+        'server_error'
+      );
+    }
+  };
+
+  /*
    * PDF upload and indexing with live stage-by-stage polling.
    */
   const uploadFile = async (file) => {
     if (!file) return;
     if (uploadState === 'uploading') return; // Prevent duplicate concurrent upload
 
+    lastFileRef.current = file;
     setNotice('');
     setUploadStage('uploading');
-    setUploadMessage('Preparing PDF for upload...');
+    setUploadMessage('Checking backend connection…');
     setUploadProgress(null);
 
     if (!file.name.toLowerCase().endsWith('.pdf')) {
@@ -925,6 +1015,8 @@ export default function App() {
     const timeoutId = setTimeout(() => controller.abort(), 45000);
 
     try {
+      await ensureBackendReady();
+
       const formData = new FormData();
       formData.append('file', file);
 
@@ -942,9 +1034,17 @@ export default function App() {
       console.log('[DocuTrace] UPLOAD response:', JSON.stringify(data, null, 2));
 
       if (!response.ok) {
-        throw new Error(
-          data.detail || data.message || `Upload failed (${response.status}).`
+        const err = new Error(
+          data.detail || data.message || `Upload failed (HTTP ${response.status}).`
         );
+        if (response.status === 504) {
+          err.kind = 'timeout';
+        } else if (response.status >= 500) {
+          err.kind = 'server_error';
+        } else {
+          err.kind = 'pdf_failed';
+        }
+        throw err;
       }
 
       const id = data.document_id ?? data.documentId ?? data.id;
@@ -973,6 +1073,7 @@ export default function App() {
       setUploadMessage('Processing document in background...');
 
       let pollAttempts = 0;
+      let consecutivePollErrors = 0;
       const maxPollAttempts = 180; // 180 * 1000ms = 3 minutes max polling window
       let completed = false;
 
@@ -984,6 +1085,7 @@ export default function App() {
           const statusRes = await fetch(API.uploadStatus(id), {
             signal: AbortSignal.timeout(8000),
           });
+          consecutivePollErrors = 0;
 
           if (!statusRes.ok) {
             if (statusRes.status === 404) continue;
@@ -1011,11 +1113,21 @@ export default function App() {
           }
 
           if (statusData.status === 'failed') {
-            throw new Error(statusData.error || statusData.detail || statusData.message || 'PDF processing failed.');
+            const err = new Error(
+              statusData.error || statusData.detail || statusData.message || 'PDF processing failed.'
+            );
+            err.kind = 'pdf_failed';
+            throw err;
           }
         } catch (pollErr) {
-          if (pollErr.name === 'TimeoutError' || pollErr.message?.includes('aborted')) {
-            // Transient timeout during polling, continue next iteration
+          const pollMsg = pollErr?.message || '';
+          const isTransientNetwork =
+            pollErr.name === 'TimeoutError' ||
+            pollMsg.includes('aborted') ||
+            pollMsg.includes('Failed to fetch') ||
+            pollMsg.includes('NetworkError');
+          if (isTransientNetwork && consecutivePollErrors < 5) {
+            consecutivePollErrors++;
             continue;
           }
           throw pollErr;
@@ -1033,14 +1145,16 @@ export default function App() {
       setUploadStage('failed');
 
       const msg = error?.message || '';
-      if (
-        msg.includes('Failed to fetch') ||
-        msg.includes('NetworkError') ||
-        msg.includes('504') ||
-        msg.includes('502') ||
-        error?.name === 'AbortError'
-      ) {
-        setNotice('Backend is currently unreachable or waking up from sleep. Please click "Retry" below.');
+      if (error?.kind === 'sleeping') {
+        setNotice(msg || 'Backend is currently unreachable or waking up from sleep. Click "Retry" below.');
+      } else if (error?.kind === 'timeout' || error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+        setNotice(msg || 'Upload request timed out. Click "Retry" below or try a smaller PDF.');
+      } else if (error?.kind === 'server_error') {
+        setNotice(msg || 'Server error while processing your request. Click "Retry" below.');
+      } else if (error?.kind === 'pdf_failed') {
+        setNotice(msg || 'PDF processing failed. Please check the file and try again.');
+      } else if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
+        setNotice('Backend is currently unreachable or waking up from sleep. Click "Retry" below.');
       } else {
         setNotice(msg || 'Could not upload this PDF. Please check the backend connection.');
       }
@@ -1919,7 +2033,29 @@ export default function App() {
             }`}
             role="status"
           >
-            {notice}
+            <span>{notice}</span>
+
+            {uploadState === 'error' && lastFileRef.current && (
+              <button
+                type="button"
+                className="notice-retry"
+                onClick={() => uploadFile(lastFileRef.current)}
+                style={{
+                  marginLeft: 'auto',
+                  marginRight: '8px',
+                  padding: '4px 10px',
+                  borderRadius: '6px',
+                  border: '1px solid currentColor',
+                  background: 'transparent',
+                  color: 'inherit',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Retry
+              </button>
+            )}
 
             <button
               type="button"

@@ -1230,6 +1230,16 @@ def upload_pdf(file: UploadFile = File(...), background: bool = False):
                 process_pdf_upload(content, filename, document_id=document_id, req_id=req_id)
             except Exception as exc:
                 print(f"[DocuTrace] Background upload job {document_id} failed: {exc}")
+                err_detail = getattr(exc, "detail", None) or str(exc) or "PDF processing failed."
+                current_job = get_upload_job(document_id)
+                if current_job and current_job.get("status") != "failed":
+                    update_upload_job(
+                        document_id,
+                        status="failed",
+                        stage="failed",
+                        error=err_detail,
+                        message=err_detail,
+                    )
             finally:
                 _upload_lock.release()
 
